@@ -1,4 +1,10 @@
 services:
+  # Default Render Free (512 MB RAM) prototype deployment:
+  # - INSTALL_ML_DEPS=false builds Dockerfile with requirements-lite.txt (no PyTorch / sentence-transformers)
+  # - EMBEDDING_BACKEND=hash keeps 384-d pgvector compatibility in <512 MB RAM
+  # - USE_IN_PROCESS_WORKER=true with IN_PROCESS_WORKER_CONCURRENCY=1 processes one job at a time
+  # For full production (>=2 GB RAM), set INSTALL_ML_DEPS=true, EMBEDDING_BACKEND=sentence_transformers,
+  # USE_IN_PROCESS_WORKER=false, and enable a separate paid background worker service.
   - type: web
     name: practice-desk-api
     runtime: docker
@@ -9,7 +15,7 @@ services:
       - key: APP_ENV
         value: production
       - key: ENABLE_DEMO_SEED
-        value: "false"
+        value: "true"
       - key: SECRET_KEY
         generateValue: true
       - key: DATABASE_URL
@@ -21,7 +27,9 @@ services:
       - key: CELERY_RESULT_BACKEND
         sync: false
       - key: USE_IN_PROCESS_WORKER
-        value: "false"
+        value: "true"
+      - key: IN_PROCESS_WORKER_CONCURRENCY
+        value: "1"
       - key: STORAGE_BACKEND
         value: s3
       - key: S3_BUCKET
@@ -36,12 +44,16 @@ services:
         sync: false
       - key: CORS_ORIGINS
         sync: false
+      - key: OCR_ENGINE
+        value: rapidocr
+      - key: EMBEDDING_BACKEND
+        value: hash
       - key: EMBEDDING_MODEL_NAME
         value: all-MiniLM-L6-v2
       - key: EMBEDDING_DIM
         value: "384"
       - key: RETRIEVAL_MODEL_VERSION
-        value: hybrid-minilm-v1
+        value: hybrid-hash-v1
       - key: LLM_PROVIDER
         value: gemini
       - key: GEMINI_MODEL
@@ -49,40 +61,17 @@ services:
       - key: GEMINI_API_KEY
         sync: false
 
-  - type: worker
-    name: practice-desk-worker
-    runtime: docker
-    dockerfilePath: ./backend/Dockerfile
-    dockerContext: ./backend
-    dockerCommand: celery -A app.worker.celery_app:celery_app worker --loglevel=info --concurrency=2
-    envVars:
-      - key: APP_ENV
-        value: production
-      - key: DATABASE_URL
-        sync: false
-      - key: REDIS_URL
-        sync: false
-      - key: CELERY_BROKER_URL
-        sync: false
-      - key: CELERY_RESULT_BACKEND
-        sync: false
-      - key: USE_IN_PROCESS_WORKER
-        value: "false"
-      - key: STORAGE_BACKEND
-        value: s3
-      - key: S3_BUCKET
-        sync: false
-      - key: S3_REGION
-        value: us-east-1
-      - key: S3_ENDPOINT_URL
-        sync: false
-      - key: S3_ACCESS_KEY_ID
-        sync: false
-      - key: S3_SECRET_ACCESS_KEY
-        sync: false
-      - key: EMBEDDING_MODEL_NAME
-        value: all-MiniLM-L6-v2
-      - key: EMBEDDING_DIM
-        value: "384"
-      - key: RETRIEVAL_MODEL_VERSION
-        value: hybrid-minilm-v1
+  # Optional full-production worker service (requires a paid worker plan with >=2 GB RAM and INSTALL_ML_DEPS=true):
+  # - type: worker
+  #   name: practice-desk-worker
+  #   runtime: docker
+  #   dockerfilePath: ./backend/Dockerfile
+  #   dockerContext: ./backend
+  #   dockerCommand: celery -A app.worker.celery_app:celery_app worker --loglevel=info --concurrency=2
+  #   envVars:
+  #     - key: APP_ENV
+  #       value: production
+  #     - key: EMBEDDING_BACKEND
+  #       value: sentence_transformers
+  #     - key: USE_IN_PROCESS_WORKER
+  #       value: "false"

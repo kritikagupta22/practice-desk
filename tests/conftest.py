@@ -24,6 +24,8 @@ def test_env(tmp_path, monkeypatch):
     monkeypatch.setenv("USE_IN_PROCESS_WORKER", "true")
     monkeypatch.setenv("LLM_PROVIDER", "extractive_fallback")
     monkeypatch.setenv("APP_ENV", "testing")
+    monkeypatch.setenv("EMBEDDING_BACKEND", "hash")
+    monkeypatch.setenv("OCR_ENGINE", "rapidocr")
     monkeypatch.setenv("SECRET_KEY", "test-secret-key-at-least-32-characters-long")
 
     from app.core.config import get_settings

@@ -28,6 +28,8 @@ services:
   api:
     build:
       context: ./backend
+      args:
+        INSTALL_ML_DEPS: "true"
     env_file:
       - .env.example
     environment:
@@ -36,6 +38,7 @@ services:
       CELERY_BROKER_URL: redis://redis:6379/1
       CELERY_RESULT_BACKEND: redis://redis:6379/2
       USE_IN_PROCESS_WORKER: "false"
+      EMBEDDING_BACKEND: sentence_transformers
       STORAGE_BACKEND: local
       LOCAL_STORAGE_PATH: /data/storage
     volumes:
@@ -51,6 +54,8 @@ services:
   worker:
     build:
       context: ./backend
+      args:
+        INSTALL_ML_DEPS: "true"
     command: celery -A app.worker.celery_app:celery_app worker --loglevel=info --concurrency=4
     env_file:
       - .env.example
@@ -60,6 +65,7 @@ services:
       CELERY_BROKER_URL: redis://redis:6379/1
       CELERY_RESULT_BACKEND: redis://redis:6379/2
       USE_IN_PROCESS_WORKER: "false"
+      EMBEDDING_BACKEND: sentence_transformers
       STORAGE_BACKEND: local
       LOCAL_STORAGE_PATH: /data/storage
     volumes:

@@ -144,7 +144,10 @@ docker compose up --build
    cd practice-desk/backend
    python -m venv .venv
    # Windows: .venv\Scripts\activate  | Linux/macOS: source .venv/bin/activate
-   pip install -r requirements.txt
+   # Lightweight install (no PyTorch; uses EMBEDDING_BACKEND=hash + RapidOCR, suitable for <=512 MB RAM):
+   pip install -r requirements-lite.txt
+   # Full ML install (includes sentence-transformers / PyTorch for EMBEDDING_BACKEND=sentence_transformers):
+   # pip install -r requirements-ml.txt   (or: pip install -r requirements.txt)
    alembic upgrade head
    uvicorn app.main:app --reload --port 8000
    ```
@@ -220,10 +223,24 @@ npm run build
   - `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`
 
 ### 4. Backend API & Worker (Render via `render.yaml` or Railway)
-- Connect the repository root (`practice-desk/`) in Render Blueprints (`render.yaml`).
-- `practice-desk-api` runs `alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}` and checks `/health`.
-- `practice-desk-worker` runs `celery -A app.worker.celery_app:celery_app worker --loglevel=info --concurrency=2`.
-- Set `APP_ENV=production`, `USE_IN_PROCESS_WORKER=false`, `SECRET_KEY` (auto-generated), `CORS_ORIGINS=https://<your-vercel-domain>.vercel.app`, `LLM_PROVIDER=gemini`, `GEMINI_API_KEY=<key>`, and `ENABLE_DEMO_SEED=true` (only if deploying a public reviewer demo; keep `false` for private production).
+
+Choose the deployment profile that matches your plan's memory:
+
+#### Profile A: Free Deployed Prototype (Render Free 512 MB RAM — Default in `render.yaml`)
+Due to the 512 MB RAM limit on free-tier web containers, PyTorch + `sentence-transformers` cannot fit in memory alongside FastAPI, PDF rendering, and RapidOCR. `backend/Dockerfile` defaults to `INSTALL_ML_DEPS=false` (`requirements-lite.txt`):
+- **Embeddings**: `EMBEDDING_BACKEND=hash` (deterministic 384-d hashing; zero PyTorch/torch import, preserves `pgvector Vector(384)` schema)
+- **Worker**: `USE_IN_PROCESS_WORKER=true` with `IN_PROCESS_WORKER_CONCURRENCY=1` (processes one job at a time inside the web service)
+- **OCR**: `OCR_ENGINE=rapidocr` (loaded lazily only when scanned/image pages require OCR)
+- **Database / Cache / LLM**: Neon `pgvector` + Upstash Redis cache + server-side Gemini API
+- **Security**: Generate/provide a `SECRET_KEY` of **at least 32 bytes** (enforced at startup when `APP_ENV=production`)
+- Set `APP_ENV=production`, `ENABLE_DEMO_SEED=true` (only for public reviewer demos), `CORS_ORIGINS=https://<your-vercel-domain>.vercel.app`, `LLM_PROVIDER=gemini`, `GEMINI_API_KEY=<key>`, `RETRIEVAL_MODEL_VERSION=hybrid-hash-v1`.
+
+#### Profile B: Full Production Architecture (`>= 2 GB` RAM + Dedicated Worker)
+- Rebuild image with `--build-arg INSTALL_ML_DEPS=true` (`requirements-ml.txt`).
+- Uncomment/provision `practice-desk-worker` running `celery -A app.worker.celery_app:celery_app worker --loglevel=info --concurrency=2`.
+- Set `USE_IN_PROCESS_WORKER=false`, `EMBEDDING_BACKEND=sentence_transformers`, `EMBEDDING_MODEL_NAME=all-MiniLM-L6-v2`, `RETRIEVAL_MODEL_VERSION=hybrid-minilm-v1`, and `STORAGE_BACKEND=s3`.
+
+> Both profiles run `alembic upgrade head` via `practice-desk-api` container startup (or deploy command) and expose lightweight `/health` and `/ready` endpoints (neither imports OCR, embeddings, or LLMs).
 
 ### 5. Frontend (Vercel)
 - Import repository in Vercel with **Root Directory** set to `frontend` (or `practice-desk/frontend`).
@@ -235,9 +252,11 @@ npm run build
 
 ## External APIs / Tools / Models Disclosure
 
-- **Embeddings**: `sentence-transformers/all-MiniLM-L6-v2` (local model; deterministic 384-d hash fallback if offline)
-- **OCR**: Tesseract OCR (`pytesseract`) when system binary is installed; `rapidocr-onnxruntime` (local ONNX PaddleOCR) when Tesseract binary is unavailable
-- **LLM**: Optional server-side Google Gemini API (`GEMINI_API_KEY`) or OpenAI-compatible API; defaults to grounded `extractive_fallback` when no external key is configured.
+- **Embeddings**: Configurable via `EMBEDDING_BACKEND`:
+  - `hash`: Deterministic 384-d feature hashing (zero PyTorch/ML RAM; used in the 512 MB free-tier prototype).
+  - `sentence_transformers`: `all-MiniLM-L6-v2` (local 384-d semantic transformer; used in full-RAM Docker/production deployments).
+- **OCR**: Tesseract OCR (`pytesseract`) when system binary is installed (`OCR_ENGINE=auto|tesseract`); `rapidocr-onnxruntime` (local ONNX PaddleOCR, lazily initialized) when configured or when Tesseract binary is unavailable.
+- **LLM**: Optional remote server-side Google Gemini API (`GEMINI_API_KEY`) or OpenAI-compatible API; defaults to grounded `extractive_fallback` when no external key is configured. No local generative model is loaded.
 
 ## Known Limitations
 

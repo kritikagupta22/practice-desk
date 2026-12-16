@@ -1,7 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
 from typing import List
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     CELERY_BROKER_URL: str = "redis://localhost:6379/1"
     CELERY_RESULT_BACKEND: str = "redis://localhost:6379/2"
     USE_IN_PROCESS_WORKER: bool = True
+    IN_PROCESS_WORKER_CONCURRENCY: int = 1
 
     # Storage
     STORAGE_BACKEND: str = "local"
@@ -48,13 +49,15 @@ class Settings(BaseSettings):
     JOB_MAX_RETRIES: int = 3
     JOB_RETRY_BACKOFF_BASE_SECONDS: int = 2
 
-    # Extraction & OCR
+    # Extraction & OCR ("auto", "rapidocr", or "tesseract")
+    OCR_ENGINE: str = "auto"
     TESSERACT_CMD: str = "tesseract"
     OCR_MIN_TEXT_CHARS_PER_PAGE: int = 80
     OCR_LANGUAGE: str = "eng"
     OCR_TIMEOUT_SECONDS: int = 60
 
-    # Embeddings & Retrieval
+    # Embeddings & Retrieval ("hash" for <=512 MB low-memory mode, "sentence_transformers" for full ML mode)
+    EMBEDDING_BACKEND: str = "hash"
     EMBEDDING_MODEL_NAME: str = "all-MiniLM-L6-v2"
     EMBEDDING_DIM: int = 384
     RETRIEVAL_MODEL_VERSION: str = "hybrid-minilm-v1"
@@ -74,6 +77,15 @@ class Settings(BaseSettings):
     @classmethod
     def _clean_cors(cls, v: str) -> str:
         return v or "http://localhost:5173"
+
+    @model_validator(mode="after")
+    def _validate_production_secret(self):
+        if self.APP_ENV.lower() == "production":
+            if len(self.SECRET_KEY.encode("utf-8")) < 32:
+                raise ValueError(
+                    "SECRET_KEY must be at least 32 bytes long when APP_ENV=production"
+                )
+        return self
 
     @property
     def cors_origin_list(self) -> List[str]:

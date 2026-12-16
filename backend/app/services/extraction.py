@@ -1,7 +1,9 @@
+import gc
 import io
 import logging
 import re
 import shutil
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Optional
 import pymupdf as fitz  # PyMuPDF
@@ -97,18 +99,23 @@ class DocumentExtractionResult:
 
 
 _rapidocr_instance = None
+_rapidocr_lock = threading.Lock()
 
 
 def _get_rapidocr():
     global _rapidocr_instance
     if _rapidocr_instance is None:
-        from rapidocr_onnxruntime import RapidOCR
-        _rapidocr_instance = RapidOCR()
+        with _rapidocr_lock:
+            if _rapidocr_instance is None:
+                from rapidocr_onnxruntime import RapidOCR
+                _rapidocr_instance = RapidOCR()
     return _rapidocr_instance
 
 
 def _tesseract_available() -> Optional[str]:
     settings = get_settings()
+    if settings.OCR_ENGINE.lower() == "rapidocr":
+        return None
     cmd = settings.TESSERACT_CMD
     if shutil.which(cmd):
         return cmd
@@ -311,15 +318,20 @@ def _run_ocr_with_orientation(img: Image.Image) -> tuple[str, list[dict[str, Any
             sc = _score(t, c, b, rotated.height)
             hr = _horiz_ratio(b)
             ub = _upright_bonus(b, rotated.height)
+            rot_size = rotated.size
+            rotated.close()
+            del rotated
             if sc > best_score * 1.05 or (best_horiz < 0.5 and hr > 0.75 and sc > best_score):
                 best_score = sc
                 best_horiz = hr
                 best_text, best_blocks, best_conf, engine = t, b, c, eng
                 best_rot = angle
-                best_size = rotated.size
+                best_size = rot_size
                 if hr >= 0.75 and ub >= 35.0 and c >= 0.85:
                     break
 
+    pre.close()
+    del pre
     return best_text, best_blocks, best_conf, engine, best_rot, best_size
 
 
@@ -1075,8 +1087,12 @@ def extract_document_bytes(
                 else:
                     # Render page to image and invoke OCR selectively (220 DPI for crisp small table digits)
                     pix = fitz_page.get_pixmap(dpi=220)
-                    img = Image.open(io.BytesIO(pix.tobytes("png")))
-                    ocr_text, ocr_blocks, ocr_conf, ocr_engine, rot_deg, _ = _run_ocr_with_orientation(img)
+                    png_bytes = pix.tobytes("png")
+                    del pix
+                    with Image.open(io.BytesIO(png_bytes)) as img:
+                        ocr_text, ocr_blocks, ocr_conf, ocr_engine, rot_deg, _ = _run_ocr_with_orientation(img)
+                    del png_bytes
+                    gc.collect()
                     ocr_norm = _normalize_ocr_text(ocr_text)
                     combined_norm = _normalize_whitespace(
                         f"{norm_embedded}\n{ocr_norm}".strip() if norm_embedded else ocr_norm
@@ -1142,7 +1158,12 @@ def extract_document_bytes(
                 transient=False,
             )
 
-        ocr_text, ocr_blocks, ocr_conf, ocr_engine, rot_deg, size = _run_ocr_with_orientation(img)
+        try:
+            ocr_text, ocr_blocks, ocr_conf, ocr_engine, rot_deg, size = _run_ocr_with_orientation(img)
+        finally:
+            img.close()
+            del img
+            gc.collect()
         norm = _normalize_ocr_text(ocr_text)
         img_tables = _reconstruct_ocr_tables(ocr_blocks)
         if ocr_conf < 0.68 or len(norm) < 30:

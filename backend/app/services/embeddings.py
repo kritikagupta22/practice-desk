@@ -2,6 +2,7 @@ import hashlib
 import logging
 import math
 import re
+import threading
 from typing import Sequence
 import numpy as np
 from app.core.config import get_settings
@@ -19,26 +20,50 @@ class EmbeddingStageError(Exception):
 class EmbeddingService:
     def __init__(self):
         self._st_model = None
-        self._load_attempted = False
+        self._loaded_backend: str | None = None
         self._backend_label = "uninitialized"
+        self._lock = threading.Lock()
+
+    def reset(self):
+        with self._lock:
+            self._st_model = None
+            self._loaded_backend = None
+            self._backend_label = "uninitialized"
 
     def _ensure_model(self):
-        if self._load_attempted:
-            return
-        self._load_attempted = True
         settings = get_settings()
-        try:
-            from sentence_transformers import SentenceTransformer
-            self._st_model = SentenceTransformer(settings.EMBEDDING_MODEL_NAME)
-            self._backend_label = f"sentence-transformers/{settings.EMBEDDING_MODEL_NAME}"
-            logger.info("Loaded embedding model %s", self._backend_label)
-        except Exception as exc:
-            logger.warning(
-                "Could not load SentenceTransformer (%s); using deterministic 384-dim offline hash projection",
-                exc,
+        requested = (settings.EMBEDDING_BACKEND or "hash").strip().lower()
+        if self._loaded_backend == requested:
+            return
+        with self._lock:
+            if self._loaded_backend == requested:
+                return
+            if requested == "hash":
+                self._st_model = None
+                self._backend_label = "deterministic-hash-384"
+                self._loaded_backend = requested
+                return
+
+            if requested == "sentence_transformers":
+                try:
+                    from sentence_transformers import SentenceTransformer
+                    self._st_model = SentenceTransformer(settings.EMBEDDING_MODEL_NAME)
+                    self._backend_label = f"sentence-transformers/{settings.EMBEDDING_MODEL_NAME}"
+                    logger.info("Loaded embedding model %s", self._backend_label)
+                except Exception as exc:
+                    logger.warning(
+                        "Could not load SentenceTransformer (%s); using deterministic 384-dim hash projection",
+                        exc,
+                    )
+                    self._st_model = None
+                    self._backend_label = "deterministic-hash-384"
+                self._loaded_backend = requested
+                return
+
+            raise EmbeddingStageError(
+                f"Unsupported EMBEDDING_BACKEND '{settings.EMBEDDING_BACKEND}'. Use 'hash' or 'sentence_transformers'.",
+                transient=False,
             )
-            self._st_model = None
-            self._backend_label = "deterministic-hash-384"
 
     @property
     def backend_label(self) -> str:
@@ -50,7 +75,7 @@ class EmbeddingService:
         tokens = re.findall(r"[a-z0-9]+", text.lower())
         if not tokens:
             return vec.tolist()
-        # Unigrams + bigrams + char 4-grams for semantic/lexical resilience offline
+        # Unigrams + bigrams + char 4-grams for semantic/lexical resilience
         features = list(tokens)
         features.extend(f"{tokens[i]}_{tokens[i+1]}" for i in range(len(tokens) - 1))
         for tok in tokens:
