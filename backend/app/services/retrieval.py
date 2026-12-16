@@ -94,6 +94,14 @@ def _lexical_score(
     return min(1.5, base_score + id_boost + phrase_boost), sorted(matched)
 
 
+def _build_pg_vector_query(chunk_query, q_emb: list[float], limit: int):
+    return (
+        chunk_query.filter(DocumentChunk.embedding.isnot(None))
+        .order_by(DocumentChunk.embedding.cosine_distance(q_emb))
+        .limit(limit)
+    )
+
+
 def retrieve_workspace_evidence(
     db: Session,
     firm_id: str,
@@ -144,14 +152,13 @@ def retrieve_workspace_evidence(
 
     # On PostgreSQL + pgvector, pre-rank top semantic candidates via native vector distance (<=>)
     # combined with lexical ILIKE identifier/term candidates before hybrid fusion.
-    is_pg = bool(db.bind and db.bind.dialect.name == "postgresql")
+    bind = db.get_bind()
+    is_pg = bool(bind is not None and bind.dialect.name == "postgresql")
     if is_pg:
-        vec_rows = (
-            chunk_query.filter(DocumentChunk.embedding.isnot(None))
-            .order_by(DocumentChunk.embedding.cosine_distance(q_emb))
-            .limit(max(48, k * 6))
-            .all()
-        )
+        if any(q_emb):
+            vec_rows = _build_pg_vector_query(chunk_query, q_emb, max(48, k * 6)).all()
+        else:
+            vec_rows = []
         lex_terms = [t for t in set(q_terms) if len(t) >= 3][:12]
         if lex_terms:
             lex_rows = (

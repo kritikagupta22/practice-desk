@@ -1,6 +1,7 @@
 import json
 import uuid
 from datetime import datetime, timezone
+from pgvector.sqlalchemy import Vector
 from sqlalchemy import JSON, TypeDecorator
 from sqlalchemy.dialects.postgresql import JSONB
 
@@ -28,6 +29,7 @@ class EmbeddingVector(TypeDecorator):
     """Uses pgvector Vector(dim) on PostgreSQL and JSON float list on SQLite."""
     impl = JSON
     cache_ok = True
+    comparator_factory = Vector.comparator_factory
 
     def __init__(self, dim: int = 384):
         super().__init__()
