@@ -94,7 +94,14 @@ class S3StorageBackend(StorageBackend):
             return False
 
     def delete(self, key: str) -> None:
-        self.client.delete_object(Bucket=self.bucket, Key=key)
+        from botocore.exceptions import ClientError
+        try:
+            self.client.delete_object(Bucket=self.bucket, Key=key)
+        except ClientError as exc:
+            err_code = str(exc.response.get("Error", {}).get("Code", ""))
+            if err_code in ("NoSuchKey", "404", "NotFound"):
+                return
+            raise
 
 
 def get_storage_backend() -> StorageBackend:

@@ -55,6 +55,9 @@ class Settings(BaseSettings):
     OCR_MIN_TEXT_CHARS_PER_PAGE: int = 80
     OCR_LANGUAGE: str = "eng"
     OCR_TIMEOUT_SECONDS: int = 60
+    OCR_RENDER_DPI: int = 220
+    OCR_MAX_IMAGE_DIM: int = 2600
+    OCR_ORIENTATION_PROBE_DIM: int = 1000
 
     # Embeddings & Retrieval ("hash" for <=512 MB low-memory mode, "sentence_transformers" for full ML mode)
     EMBEDDING_BACKEND: str = "hash"

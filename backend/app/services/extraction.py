@@ -112,10 +112,8 @@ def _get_rapidocr():
     return _rapidocr_instance
 
 
-def _tesseract_available() -> Optional[str]:
+def _find_tesseract_cmd() -> Optional[str]:
     settings = get_settings()
-    if settings.OCR_ENGINE.lower() == "rapidocr":
-        return None
     cmd = settings.TESSERACT_CMD
     if shutil.which(cmd):
         return cmd
@@ -128,6 +126,44 @@ def _tesseract_available() -> Optional[str]:
     return None
 
 
+def _resolve_ocr_engine() -> tuple[str, Optional[str]]:
+    """Explicitly resolve the configured OCR engine without silent cross-engine switching."""
+    settings = get_settings()
+    mode = (settings.OCR_ENGINE or "auto").strip().lower()
+    if mode == "rapidocr":
+        return "rapidocr", None
+    if mode == "tesseract":
+        tess_cmd = _find_tesseract_cmd()
+        if not tess_cmd:
+            raise ExtractionStageError(
+                code="OCR_ENGINE_UNAVAILABLE",
+                message="OCR_ENGINE=tesseract requested, but Tesseract binary was not found.",
+                stage="EXTRACTING",
+                transient=False,
+            )
+        return "tesseract", tess_cmd
+    if mode == "auto":
+        tess_cmd = _find_tesseract_cmd()
+        if tess_cmd:
+            return "tesseract", tess_cmd
+        return "rapidocr", None
+    raise ExtractionStageError(
+        code="INVALID_OCR_ENGINE",
+        message=f"Unsupported OCR_ENGINE '{settings.OCR_ENGINE}'. Expected 'auto', 'rapidocr', or 'tesseract'.",
+        stage="EXTRACTING",
+        transient=False,
+    )
+
+
+def _downscale_max_side(img: Image.Image, max_dim: int) -> tuple[Image.Image, bool]:
+    """Return a resized copy if longest side exceeds max_dim; bool indicates whether a new image was allocated."""
+    if max_dim <= 0 or max(img.size) <= max_dim:
+        return img, False
+    scale = max_dim / float(max(img.size))
+    new_size = (max(1, int(round(img.width * scale))), max(1, int(round(img.height * scale))))
+    return img.resize(new_size, Image.Resampling.BILINEAR), True
+
+
 def _deskew_image(gray: Image.Image) -> tuple[Image.Image, float]:
     """Generic horizontal-projection-variance deskew for slightly tilted scans (-3 to +3 deg)."""
     if min(gray.size) < 300:
@@ -136,49 +172,88 @@ def _deskew_image(gray: Image.Image) -> tuple[Image.Image, float]:
     small = gray.resize((max(1, int(gray.width * scale)), max(1, int(gray.height * scale))), Image.Resampling.BILINEAR)
     arr = (np.array(small) < 205).astype(np.float32)
     if arr.sum() < 50:
+        small.close()
+        del arr
         return gray, 0.0
 
     best_angle = 0.0
     best_var = float(np.var(arr.sum(axis=1)))
+    del arr
     for tenth in range(-30, 31, 3):
         angle = tenth / 10.0
         if angle == 0.0:
             continue
         rot_small = small.rotate(angle, resample=Image.Resampling.BILINEAR, fillcolor=255)
         r_arr = (np.array(rot_small) < 205).astype(np.float32)
+        rot_small.close()
         v = float(np.var(r_arr.sum(axis=1)))
+        del r_arr
         if v > best_var * 1.02:
             best_var = v
             best_angle = angle
+    small.close()
 
     if abs(best_angle) >= 0.25:
         return gray.rotate(best_angle, resample=Image.Resampling.BICUBIC, fillcolor=255), best_angle
     return gray, 0.0
 
 
-def _preprocess_image_for_ocr(img: Image.Image) -> Image.Image:
-    img = ImageOps.exif_transpose(img)
-    if img.mode != "RGB":
-        img = img.convert("RGB")
-    gray = ImageOps.grayscale(img)
-    gray = ImageOps.autocontrast(gray, cutoff=1)
-    gray = ImageEnhance.Contrast(gray).enhance(1.35)
-    gray, _ = _deskew_image(gray)
-    return gray.convert("RGB")
+def _preprocess_image_for_ocr(img: Image.Image, max_dim: int = 2600) -> Image.Image:
+    transposed = ImageOps.exif_transpose(img)
+    bounded, allocated_scale = _downscale_max_side(transposed, max_dim)
+    if allocated_scale and transposed is not img:
+        transposed.close()
+    rgb = bounded if bounded.mode == "RGB" else bounded.convert("RGB")
+    if rgb is not bounded and bounded is not img:
+        bounded.close()
+    gray = ImageOps.grayscale(rgb)
+    if rgb is not img and rgb is not transposed:
+        rgb.close()
+    contrast_gray = ImageOps.autocontrast(gray, cutoff=1)
+    gray.close()
+    enhanced = ImageEnhance.Contrast(contrast_gray).enhance(1.35)
+    contrast_gray.close()
+    deskewed, _ = _deskew_image(enhanced)
+    if deskewed is not enhanced:
+        enhanced.close()
+    out = deskewed.convert("RGB")
+    deskewed.close()
+    return out
 
 
-def _run_ocr_single_orientation(img: Image.Image) -> tuple[str, list[dict[str, Any]], float, str]:
-    tess_cmd = _tesseract_available()
-    if tess_cmd:
+def _run_ocr_single_orientation(
+    img: Image.Image,
+    engine_name: Optional[str] = None,
+    tess_cmd: Optional[str] = None,
+) -> tuple[str, list[dict[str, Any]], float, str]:
+    if engine_name is None:
+        engine_name, tess_cmd = _resolve_ocr_engine()
+
+    if engine_name == "tesseract":
+        if not tess_cmd:
+            raise ExtractionStageError(
+                code="OCR_ENGINE_UNAVAILABLE",
+                message="Tesseract OCR binary was not found.",
+                stage="EXTRACTING",
+                transient=False,
+            )
         import pytesseract
         pytesseract.pytesseract.tesseract_cmd = tess_cmd
         settings = get_settings()
-        data = pytesseract.image_to_data(
-            img,
-            lang=settings.OCR_LANGUAGE,
-            output_type=pytesseract.Output.DICT,
-            timeout=settings.OCR_TIMEOUT_SECONDS,
-        )
+        try:
+            data = pytesseract.image_to_data(
+                img,
+                lang=settings.OCR_LANGUAGE,
+                output_type=pytesseract.Output.DICT,
+                timeout=settings.OCR_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            raise ExtractionStageError(
+                code="OCR_ENGINE_FAILED",
+                message=f"Tesseract OCR failed: {exc}",
+                stage="EXTRACTING",
+                transient=True,
+            )
         blocks: list[dict[str, Any]] = []
         lines_map: dict[tuple[int, int, int], list[str]] = {}
         line_bboxes: dict[tuple[int, int, int], list[int]] = {}
@@ -217,19 +292,29 @@ def _run_ocr_single_orientation(img: Image.Image) -> tuple[str, list[dict[str, A
         avg_conf = sum(confs) / len(confs) if confs else 0.0
         return "\n".join(text_lines), blocks, avg_conf, "tesseract"
 
-    # Fallback: RapidOCR (real local ONNX OCR)
+    # RapidOCR (local ONNX OCR)
     try:
         ocr = _get_rapidocr()
     except Exception as exc:
         raise ExtractionStageError(
             code="OCR_ENGINE_UNAVAILABLE",
-            message=f"No OCR engine available (Tesseract missing and RapidOCR failed: {exc})",
+            message=f"RapidOCR initialization failed: {exc}",
             stage="EXTRACTING",
             transient=False,
         )
 
     arr = np.array(img)
-    result, _ = ocr(arr)
+    try:
+        result, _ = ocr(arr)
+    except Exception as exc:
+        raise ExtractionStageError(
+            code="OCR_ENGINE_FAILED",
+            message=f"RapidOCR inference failed: {exc}",
+            stage="EXTRACTING",
+            transient=True,
+        )
+    finally:
+        del arr
     blocks = []
     confs = []
     if not result:
@@ -279,10 +364,9 @@ def _run_ocr_single_orientation(img: Image.Image) -> tuple[str, list[dict[str, A
 
 
 def _run_ocr_with_orientation(img: Image.Image) -> tuple[str, list[dict[str, Any]], float, str, int, tuple[int, int]]:
-    pre = _preprocess_image_for_ocr(img)
-    best_text, best_blocks, best_conf, engine = _run_ocr_single_orientation(pre)
-    best_rot = 0
-    best_size = pre.size
+    settings = get_settings()
+    engine_name, tess_cmd = _resolve_ocr_engine()
+    pre = _preprocess_image_for_ocr(img, max_dim=settings.OCR_MAX_IMAGE_DIM)
 
     def _horiz_ratio(blocks: list[dict[str, Any]]) -> float:
         if not blocks:
@@ -307,28 +391,71 @@ def _run_ocr_with_orientation(img: Image.Image) -> tuple[str, list[dict[str, Any
         alpha_words = len(re.findall(r"[A-Za-z]{3,}", txt))
         return alpha_words * 1.5 + conf * 20.0 + len(blocks) * 0.4 + _horiz_ratio(blocks) * 50.0 + _upright_bonus(blocks, img_h)
 
-    best_score = _score(best_text, best_conf, best_blocks, pre.height)
-    best_horiz = _horiz_ratio(best_blocks)
-    # Try rotations if text looks sideways (low horizontal box ratio), sparse, or low-confidence
-    if best_horiz < 0.65 or best_conf < 0.72 or len(re.findall(r"[A-Za-z]{3,}", best_text)) < 12 or pre.width > pre.height:
-        angles = (90, 270) if (pre.width > pre.height or best_horiz < 0.65) else (180,)
+    def _pick_best_angle_downscaled(angles: tuple[int, ...], baseline_probe_score: Optional[float] = None) -> tuple[int, float]:
+        probe_base, probe_alloc = _downscale_max_side(pre, settings.OCR_ORIENTATION_PROBE_DIM)
+        best_ang = 0
+        best_probe_sc = baseline_probe_score if baseline_probe_score is not None else -1.0
+        best_probe_hr = 0.0
+        if baseline_probe_score is None:
+            t0, b0, c0, _ = _run_ocr_single_orientation(probe_base, engine_name=engine_name, tess_cmd=tess_cmd)
+            best_probe_sc = _score(t0, c0, b0, probe_base.height)
+            best_probe_hr = _horiz_ratio(b0)
+
         for angle in angles:
-            rotated = pre.rotate(angle, expand=True)
-            t, b, c, eng = _run_ocr_single_orientation(rotated)
-            sc = _score(t, c, b, rotated.height)
+            rot_probe = probe_base.rotate(angle, expand=True)
+            t, b, c, _ = _run_ocr_single_orientation(rot_probe, engine_name=engine_name, tess_cmd=tess_cmd)
+            sc = _score(t, c, b, rot_probe.height)
             hr = _horiz_ratio(b)
-            ub = _upright_bonus(b, rotated.height)
-            rot_size = rotated.size
-            rotated.close()
-            del rotated
-            if sc > best_score * 1.05 or (best_horiz < 0.5 and hr > 0.75 and sc > best_score):
-                best_score = sc
-                best_horiz = hr
-                best_text, best_blocks, best_conf, engine = t, b, c, eng
-                best_rot = angle
-                best_size = rot_size
+            ub = _upright_bonus(b, rot_probe.height)
+            rot_probe.close()
+            del rot_probe
+            if sc > best_probe_sc * 1.05 or (best_probe_hr < 0.5 and hr > 0.75 and sc > best_probe_sc):
+                best_probe_sc = sc
+                best_probe_hr = hr
+                best_ang = angle
                 if hr >= 0.75 and ub >= 35.0 and c >= 0.85:
                     break
+        if probe_alloc:
+            probe_base.close()
+        return best_ang, best_probe_sc
+
+    best_rot = 0
+    best_size = pre.size
+
+    if pre.width > pre.height:
+        # Landscape scan: select best angle on a lightweight downscaled probe first, then run full-res OCR once
+        best_rot, _ = _pick_best_angle_downscaled((90, 270))
+        if best_rot != 0:
+            rotated_full = pre.rotate(best_rot, expand=True)
+            best_size = rotated_full.size
+            best_text, best_blocks, best_conf, engine = _run_ocr_single_orientation(
+                rotated_full, engine_name=engine_name, tess_cmd=tess_cmd
+            )
+            rotated_full.close()
+            del rotated_full
+        else:
+            best_text, best_blocks, best_conf, engine = _run_ocr_single_orientation(
+                pre, engine_name=engine_name, tess_cmd=tess_cmd
+            )
+    else:
+        # Portrait scan: run full-res 0-deg once; only probe alternate rotations if text appears sideways/sparse/low-conf
+        best_text, best_blocks, best_conf, engine = _run_ocr_single_orientation(
+            pre, engine_name=engine_name, tess_cmd=tess_cmd
+        )
+        best_horiz = _horiz_ratio(best_blocks)
+        if best_horiz < 0.65 or best_conf < 0.72 or len(re.findall(r"[A-Za-z]{3,}", best_text)) < 12:
+            # Score 0-deg baseline on same downscaled scale for apples-to-apples rotation comparison
+            cand_angles = (90, 270, 180) if best_horiz < 0.65 else (180,)
+            chosen_angle, _ = _pick_best_angle_downscaled(cand_angles)
+            if chosen_angle != 0:
+                rotated_full = pre.rotate(chosen_angle, expand=True)
+                best_rot = chosen_angle
+                best_size = rotated_full.size
+                best_text, best_blocks, best_conf, engine = _run_ocr_single_orientation(
+                    rotated_full, engine_name=engine_name, tess_cmd=tess_cmd
+                )
+                rotated_full.close()
+                del rotated_full
 
     pre.close()
     del pre
@@ -1085,14 +1212,16 @@ def extract_document_bytes(
                         )
                     )
                 else:
-                    # Render page to image and invoke OCR selectively (220 DPI for crisp small table digits)
-                    pix = fitz_page.get_pixmap(dpi=220)
-                    png_bytes = pix.tobytes("png")
+                    # Render page directly to bounded RGB buffer (avoid intermediate PNG encode/decode copy)
+                    pix = fitz_page.get_pixmap(dpi=settings.OCR_RENDER_DPI, colorspace=fitz.csRGB)
+                    img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
                     del pix
-                    with Image.open(io.BytesIO(png_bytes)) as img:
+                    try:
                         ocr_text, ocr_blocks, ocr_conf, ocr_engine, rot_deg, _ = _run_ocr_with_orientation(img)
-                    del png_bytes
-                    gc.collect()
+                    finally:
+                        img.close()
+                        del img
+                        gc.collect()
                     ocr_norm = _normalize_ocr_text(ocr_text)
                     combined_norm = _normalize_whitespace(
                         f"{norm_embedded}\n{ocr_norm}".strip() if norm_embedded else ocr_norm

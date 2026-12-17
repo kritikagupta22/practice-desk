@@ -121,6 +121,28 @@ class RetrievalCache:
         with self._lock:
             self._local.clear()
 
+    def invalidate_workspaces(self, workspace_ids: list[str]) -> int:
+        """Remove cached RAG entries for the given workspaces from local LRU and Redis."""
+        if not workspace_ids:
+            return 0
+        ws_tokens = [f":ws={ws_id}:" for ws_id in workspace_ids]
+        removed = 0
+        with self._lock:
+            keys_to_del = [k for k in self._local.keys() if any(tok in k for tok in ws_tokens)]
+            for k in keys_to_del:
+                self._local.pop(k, None)
+                removed += 1
+        client = self._get_redis()
+        if client is not None:
+            for ws_id in workspace_ids:
+                try:
+                    batch = list(client.scan_iter(match=f"pd:rag:v1:*:ws={ws_id}:*", count=200))
+                    if batch:
+                        removed += int(client.delete(*batch) or 0)
+                except Exception as exc:
+                    logger.warning("Redis cache invalidation warning for ws=%s: %s", ws_id, exc)
+        return removed
+
 
 retrieval_cache = RetrievalCache()
 

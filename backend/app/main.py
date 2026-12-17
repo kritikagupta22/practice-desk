@@ -11,7 +11,9 @@ from app.api.routes_documents import router as documents_router
 from app.api.routes_firms import router as firms_router
 from app.core.config import get_settings
 from app.core.database import ensure_pgvector_extension, get_db
-from app.services.seed import seed_demo_tenants
+from app.core.deps import get_current_user
+from app.models.auth import User
+from app.services.seed import reset_demo_workspaces, seed_demo_tenants, user_is_demo_firm_admin
 
 logging.basicConfig(
     level=logging.INFO,
@@ -70,12 +72,35 @@ def readiness_check(db: Session = Depends(get_db)):
     return {"status": "ready"}
 
 
-@app.post("/api/system/seed-demo", tags=["System"])
-def seed_demo_endpoint(db: Session = Depends(get_db)):
-    if settings.APP_ENV == "production" and not settings.ENABLE_DEMO_SEED:
+def _ensure_demo_mode_enabled() -> None:
+    cfg = get_settings()
+    if (
+        (settings.APP_ENV.lower() == "production" and not settings.ENABLE_DEMO_SEED)
+        or (cfg.APP_ENV.lower() == "production" and not cfg.ENABLE_DEMO_SEED)
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Demo seeding is disabled in production (set ENABLE_DEMO_SEED=true only for public demo environments)",
+            detail="Demo endpoint is disabled in production (set ENABLE_DEMO_SEED=true only for public demo environments)",
         )
+
+
+@app.post("/api/system/seed-demo", tags=["System"])
+def seed_demo_endpoint(db: Session = Depends(get_db)):
+    _ensure_demo_mode_enabled()
     summary = seed_demo_tenants(db)
     return {"seeded": True, **summary}
+
+
+@app.post("/api/system/reset-demo", tags=["System"])
+def reset_demo_endpoint(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Controlled demo reset clearing documents, jobs, chunks, chats, cache, and storage for demo workspaces only."""
+    _ensure_demo_mode_enabled()
+    if not user_is_demo_firm_admin(db, current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Access denied: demo firm OWNER or ADMIN authorization required to reset demo data",
+        )
+    return reset_demo_workspaces(db)
